@@ -13,6 +13,10 @@ on:
         description: 'Do not create an issue; only log selection'
         required: false
         type: boolean
+      scheduler_run_id:
+        description: 'Internal random-scheduler run identifier'
+        required: false
+        type: string
 
 permissions:
   actions: read
@@ -1226,6 +1230,9 @@ jobs:
               repo: context.repo.repo,
               title: issueTitle,
               body: issueBody,
+              // Include labels in the creation request so GitHub receives this as
+              // a good-first-issue at the same time as the opened event.
+              labels,
               type: 'Task'
             };
 
@@ -1237,7 +1244,7 @@ jobs:
 
             console.log(`Created issue #${response.data.number}: ${issueTitle}`);
 
-            // Pass labels to the next step via output (labels/reactions/comments use GITHUB_TOKEN)
+            // Pass labels to the next step for logging and backwards-compatible outputs.
             core.setOutput('issue_labels', labels.join(','));
 
             state.lastType = selectedType;
@@ -1257,17 +1264,45 @@ jobs:
             core.setOutput('notify_discord', 'false');
             core.setOutput('backlog_file', backlogFileMap[selectedType] || 'community/backlog/');
 
-      - name: Apply labels, reactions, and welcome comment
+      - name: Report random scheduler outcome
+        if: always() && inputs.scheduler_run_id != '' && vars.COMMUNITY_ISSUE_SCHEDULER_CALLBACK_URL != ''
+        continue-on-error: true
+        env:
+          SCHEDULER_RUN_ID: ${{ inputs.scheduler_run_id }}
+          SCHEDULER_CALLBACK_URL: ${{ vars.COMMUNITY_ISSUE_SCHEDULER_CALLBACK_URL }}
+          SCHEDULER_CALLBACK_SECRET: ${{ secrets.COMMUNITY_ISSUE_SCHEDULER_CALLBACK_SECRET }}
+          ISSUE_CREATED: ${{ steps.create-issue.outputs.issue_created }}
+          ISSUE_REASON: ${{ steps.create-issue.outputs.reason }}
+        run: |
+          if [ -z "$SCHEDULER_CALLBACK_SECRET" ]; then
+            echo "Scheduler callback secret is not configured; the scheduler lease will expire and retry."
+            exit 0
+          fi
+
+          if [ "$ISSUE_CREATED" = "true" ]; then
+            outcome=created
+          elif [ "$ISSUE_REASON" = "no_available_items" ]; then
+            outcome=no_issue
+          else
+            outcome=failed
+          fi
+
+          curl --fail-with-body --silent --show-error \
+            --max-time 10 \
+            -X POST "$SCHEDULER_CALLBACK_URL" \
+            -H "Authorization: Bearer $SCHEDULER_CALLBACK_SECRET" \
+            -H "Content-Type: application/json" \
+            --data "{\"runId\":\"$SCHEDULER_RUN_ID\",\"outcome\":\"$outcome\"}"
+
+      - name: Add reactions and welcome comment
         if: steps.create-issue.outputs.issue_created == 'true'
         uses: actions/github-script@v7
         env:
           ISSUE_NUMBER: ${{ steps.create-issue.outputs.issue_number }}
-          ISSUE_LABELS: ${{ steps.create-issue.outputs.issue_labels }}
         with:
           github-token: ${{ secrets.AUTOMATION_PR_TOKEN || secrets.GITHUB_TOKEN }}
           script: |
             const issueNumber = Number(process.env.ISSUE_NUMBER);
-            const labels = process.env.ISSUE_LABELS.split(',').filter(Boolean);
             const templates = require('./.github/templates/messages.cjs');
             const t = templates.issueCreation;
             const reactionPool = ['+1', '-1', 'laugh', 'hooray', 'confused', 'heart', 'rocket', 'eyes'];
@@ -1275,19 +1310,6 @@ jobs:
             function pickRandomReactions(count) {
               const shuffled = [...reactionPool].sort(function() { return Math.random() - 0.5; });
               return shuffled.slice(0, Math.min(count, reactionPool.length));
-            }
-
-            // Apply labels
-            try {
-              await github.rest.issues.addLabels({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issueNumber,
-                labels
-              });
-              console.log(`Applied labels: ${labels.join(', ')}`);
-            } catch (e) {
-              console.log(`Could not apply labels: ${e.message}`);
             }
 
             // Add five random unique reactions to issue
